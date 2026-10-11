@@ -13,6 +13,26 @@ hormigón armado. Implementa el cálculo del Jacobiano analítico para separar l
 componente geométrica del Residuo de Compatibilidad Elástica (T_hiper) y 
 evalúa la seguridad del nodo mediante MCFT (Modified Compression Field Theory).
 ===============================================================================
+
+-------------------------------------------------------------------------------
+REGISTRO DE CORRECCIONES (v2, octubre 2026) -- cada cambio lleva la marca [FIX-n]
+-------------------------------------------------------------------------------
+[FIX-1] Unidades consistentes (kN, m): E y G en kN/m2, cargas en kN. Antes: E en Pa y
+        cargas "300" => 300 N, de modo que la energia salia 10^6 veces menor (271.6 uJ
+        en lugar de 271.6 J). Las FUERZAS no cambian (el modelo es lineal y todos los
+        elementos escalan igual); solo cambian desplazamientos y energia.
+[FIX-2] get_hiper_reactions: se elimina la division entre 1000 (las fuerzas ya estan en kN;
+        el cortante salia 0.06/0.09 kN en lugar de 56/88 kN).
+[FIX-3] Estudio del jacobiano: svd(full_matrices=True). Con False, U es 3x2 y U[:, rank:]
+        queda vacio, por lo que la "proyeccion sobre Nul(J^T)" salia 0.000000 trivialmente.
+[FIX-4] Cargas de los experimentos y del jacobiano unificadas en P_NODO = 300 kN (antes 600).
+[FIX-5] plot_results: el enlace rigido se detecta por su bandera, no por E > 1e11.
+[FIX-6] form_finding_loop: parametros es_start / es_factor (parada temprana) y opcion
+        sync_initial_z. Por defecto el comportamiento es el ORIGINAL.
+[FIX-7] MCFT: demanda = fuerza axial de la rama (N_u), area = seccion real del optimizador,
+        factor phi, y aviso cuando beta_s esta en su tope. Se ejecuta DESPUES del optimizador.
+[FIX-8] Diagnostico energetico: conversion kN*m -> J.
+===============================================================================
 """
 
 import numpy as np
@@ -20,6 +40,11 @@ import math
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 from copy import deepcopy
+
+# [FIX-1] --- SISTEMA DE UNIDADES: kN, m ---------------------------------------
+E_C,   G_C   = 30e6, 12e6     # concreto: 30 GPa = 30e6 kN/m2 ; G = 12 GPa
+E_RIG, G_RIG = 30e9, 12e9     # capitel "rigido": 10^3 x concreto (30 000 GPa)
+P_NODO = 300.0                # [FIX-4] carga vertical por nodo superior, kN
 
 class FormFindingFEM:
     def __init__(self):
@@ -253,9 +278,19 @@ class FormFindingFEM:
     # --------------------------------------------------------------
     # 5. BUCLE PRINCIPAL DE FORM-FINDING
     # --------------------------------------------------------------
-    def form_finding_loop(self, max_iter=10000, tol=1e-3, w_max=0.1, w_min=0.01, lam=0.1, verbose=True):
+    def form_finding_loop(self, max_iter=10000, tol=1e-3, w_max=0.1, w_min=0.01, lam=0.1, verbose=True,
+                          es_start=500, es_factor=1.15, sync_initial_z=False):
+        # [FIX-6] es_start / es_factor: la parada temprana actúa si it > es_start y T_res > es_factor * T_best
+        #         (valores originales: 500 y 1.15). Con sync_initial_z=True la cota Z inicial de cada rama se
+        #         ajusta a alpha_inicial_deg (por defecto False: se conserva el Z0 con que se construyó el nodo,
+        #         p. ej. 2.5 m, mientras 'alpha' arranca en 35°; ver nota en el paper, Tabla 5, fila 0).
         # Guardar geometría inicial (para visualización posterior)
         self.initial_node_coords = deepcopy([{'x':n['x'], 'y':n['y'], 'z':n['z']} for n in self.nodes])
+        if sync_initial_z:   # [FIX-6]
+            for e_ in self.elements:
+                if e_.get('is_branch', False):
+                    bp_ = e_['branch_params']
+                    self.nodes[bp_['node_inf']]['z'] = self.nodes[bp_['node_sup']]['z'] - bp_['L_xy'] * math.tan(bp_['alpha_rad'])
         
         # Historiales
         self.history_Tres = []      # norma del residuo
@@ -358,9 +393,9 @@ class FormFindingFEM:
 
             # --- PARADA TEMPRANA ---
             # Validar divergencia solo después de una fase inicial de estabilización
-            if it > 500:
+            if it > es_start:   # [FIX-6]
                 # Si el residuo sube un 15% por encima del mínimo histórico, cortamos
-                if T_res > best_Tres * 1.15:
+                if T_res > best_Tres * es_factor:   # [FIX-6]
                     if verbose:
                         print(f"\n[Early Stopping] Divergencia detectada. Deteniendo iteraciones en la {it}.")
                     break
@@ -417,47 +452,51 @@ class FormFindingFEM:
     # --------------------------------------------------------------
     # 7. POST-PROCESO: VERIFICACIÓN MCFT
     # --------------------------------------------------------------
-    def post_process_MCFT(self, T_res_kN, f_c_MPa, E_s_MPa, A_s_mm2, A_biela_mm2, V_u_kN, theta_deg):
+    def fuerza_axial_max_ramas(self):
+        """[FIX-7] Mayor fuerza axial (kN) en el arranque de las ramas: demanda N_u del puntal.
+        Es la misma magnitud que usa el optimizador (norma de las fuerzas nodales del elemento)."""
+        N = []
+        for e in self.elements:
+            if e.get('is_branch', False):
+                f = self.obtener_fuerzas_nodales_elemento(e)
+                bp = e['branch_params']
+                F = f[0:3] if bp['node_inf'] == e['i'] else f[6:9]
+                N.append(float(np.linalg.norm(F)))
+        return max(N) if N else 0.0
+
+    def post_process_MCFT(self, T_res_kN, f_c_MPa, E_s_MPa, A_s_mm2, A_biela_mm2, N_u_kN, phi=0.75, etiqueta="nodo"):
         """
-        Evalúa la capacidad del nodo tridimensional utilizando la Teoría del Campo 
-        de Compresión Modificada (MCFT), considerando el residuo T_res como 
-        fuerza de hendimiento tridimensional.
+        [FIX-7] Verificación del puntal con MCFT, usando T_res como fuerza de hendimiento.
+        Compara FUERZA AXIAL con FUERZA AXIAL:  N_u  <=  F_nn = 0.85 f'c A_biela beta_s.
+        (Antes se comparaba V_u = 400 kN con F_nn*sin(theta), con A_biela = 200000 mm2, que
+        excede la sección real de la rama.)  Unidades: T_res y N_u en kN; f'c, E_s en MPa; áreas en mm2.
+        Se ejecuta DESPUÉS del optimizador, para usar el diámetro real del puntal.
         """
-        # Conversión de T_res a Newtons para consistencia de unidades con MPa y mm2
         T_res_N = T_res_kN * 1000.0
-        
-        # Cálculo de deformación unitaria transversal (ε_t)
-        eps_t = T_res_N / (E_s_MPa * A_s_mm2)
-        
-        # Factor de eficiencia del puntal (β_s) con límite máximo de 1.0
-        beta_s = (E_s_MPa * A_s_mm2) / (0.8 * E_s_MPa * A_s_mm2 + 170.0 * T_res_N)
-        beta_s = min(beta_s, 1.0)
-        
-        # Capacidad nominal del puntal de concreto a compresión (F_nn) en kN
-        F_nn_N = 0.85 * f_c_MPa * A_biela_mm2 * beta_s
-        F_nn_kN = F_nn_N / 1000.0
-        
-        # Proyección vertical para resistir el cortante último
-        theta_rad = math.radians(theta_deg)
-        Capacidad_vertical_kN = F_nn_kN * math.sin(theta_rad)
-        
-        # Dictamen de seguridad
-        margen = Capacidad_vertical_kN / V_u_kN if V_u_kN > 0 else 0
-        status = "CUMPLE ✓" if Capacidad_vertical_kN >= V_u_kN else "NO CUMPLE ✗"
-        
-        print("\n=== POST-PROCESO: VERIFICACIÓN MCFT ===")
-        print(f"Demanda neta de hendimiento (|T_res|) : {T_res_kN:.2f} kN")
-        print(f"Deformación transversal (ε_t)         : {eps_t:.6f} mm/mm")
-        print(f"Factor de eficiencia (β_s)            : {beta_s:.3f}")
-        print(f"Capacidad nominal del puntal (F_nn)   : {F_nn_kN:.2f} kN")
-        print(f"Capacidad vertical disponible         : {Capacidad_vertical_kN:.2f} kN")
-        print(f"Cortante último actuante (V_u)        : {V_u_kN:.2f} kN")
-        print(f"Ratio Demanda/Capacidad               : {1/margen:.2f}" if margen > 0 else "N/A")
-        print(f"Estado de Verificación                : {status}")
+        eps_t = T_res_N / (E_s_MPa * A_s_mm2)                       # deformación transversal
+        beta_sin_tope = 1.0 / (0.8 + 170.0 * eps_t)                 # = E_s A_s / (0.8 E_s A_s + 170 T_res)
+        beta_s = min(beta_sin_tope, 1.0)                            # tope de 1.0
+        # T_res a partir del cual beta_s empieza a reducirse (beta_sin_tope = 1):
+        T_umbral_kN = (0.2 / 170.0) * E_s_MPa * A_s_mm2 / 1000.0
+        F_nn_kN = 0.85 * f_c_MPa * A_biela_mm2 * beta_s / 1000.0
+        ratio = N_u_kN / F_nn_kN if F_nn_kN > 0 else float('inf')
+        ratio_phi = N_u_kN / (phi * F_nn_kN) if F_nn_kN > 0 else float('inf')
+        status = "CUMPLE ✓" if ratio_phi <= 1.0 else "NO CUMPLE ✗"
+
+        print(f"\n=== POST-PROCESO: VERIFICACIÓN MCFT ({etiqueta}) ===")
+        print(f"Residuo T_res como fuerza de hendimiento : {T_res_kN:.4f} kN")
+        print(f"Deformación transversal (eps_t)          : {eps_t:.6e}")
+        print(f"beta_s sin tope / adoptado               : {beta_sin_tope:.3f} / {beta_s:.3f}")
+        if beta_sin_tope >= 1.0:
+            print(f"  [aviso] beta_s está en su tope: la verificación no responde a T_res por debajo de ~{T_umbral_kN:.1f} kN")
+        print(f"Área del puntal                          : {A_biela_mm2:.0f} mm2")
+        print(f"Capacidad nominal F_nn                   : {F_nn_kN:.1f} kN")
+        print(f"Demanda axial N_u                        : {N_u_kN:.1f} kN")
+        print(f"Ratio N_u / F_nn                         : {ratio:.2f}")
+        print(f"Ratio N_u / (phi F_nn), phi = {phi:.2f}      : {ratio_phi:.2f}   -> {status}")
         print("=====================================================================")
-        
-        return beta_s, Capacidad_vertical_kN
-    
+        return beta_s, F_nn_kN, ratio
+
     # --------------------------------------------------------------
     # 8. DIAGNÓSTICO ENERGÉTICO (ÍNDICE FUNICULAR)
     # --------------------------------------------------------------
@@ -494,9 +533,10 @@ class FormFindingFEM:
             U_axial += u_ax
             U_flex += u_fl
 
-        U_total = U_axial + U_flex
+        U_total = U_axial + U_flex          # kN·m (unidades del modelo)
         if U_total == 0:
             return
+        U_total_J = U_total * 1000.0        # [FIX-8] kN·m -> J
 
         pct_axial = (U_axial / U_total) * 100
         pct_flex = (U_flex / U_total) * 100
@@ -514,18 +554,18 @@ class FormFindingFEM:
 
         # --- CORRECCIÓN DE FORMATO DE ENERGÍA ---
         # Escalado dinámico para evitar el truncamiento a "0.00 J"
-        if U_total < 1e-3:
-            energia_str = f"{U_total * 1e6:.2f} µJ"
-        elif U_total < 1.0:
-            energia_str = f"{U_total * 1000:.2f} mJ"
+        if U_total_J < 1e-3:
+            energia_str = f"{U_total_J * 1e6:.2f} µJ"
+        elif U_total_J < 1.0:
+            energia_str = f"{U_total_J * 1000:.2f} mJ"
         else:
-            energia_str = f"{U_total:.2f} J"
+            energia_str = f"{U_total_J:.2f} J"
 
         print("\n================================================")
         print("            DIAGNÓSTICO FUNICULAR               ")
         print("================================================")
-        print(f"T_res global remanente = {self.history_Tres[-1]:.2f} kN")
-        print(f"Energía de deformación = {energia_str} (Bruto: {U_total:.4e} J)")
+        print(f"T_res global remanente = {self.history_Tres[-1]:.4f} kN")
+        print(f"Energía de deformación = {energia_str} (Bruto: {U_total_J:.4e} J)")
         print("------------------------------------------------")
         print(f"Energía axial          = {pct_axial:.1f} %")
         print(f"Energía flexión/corte  = {pct_flex:.1f} %")
@@ -682,7 +722,7 @@ class FormFindingFEM:
             if e.get('is_branch', False):
                 color = 'blue'
                 lbl = 'Rama hija'
-            elif e['E'] > 1e11: # Detección de enlace rígido
+            elif e.get('is_rigid_link', False):  # [FIX-5] detección por bandera
                 color = 'black'
                 lbl = 'Capitel (Rígido)'
             else:
@@ -829,8 +869,8 @@ def build_arboreal_structure(base_fix, capitel_rigido=True, enlace_extra=False):
     """
     Construye la estructura arbórea con condiciones de borde variables.
     - base_fix: lista de 6 ints (0/1) para los DOF de la base.
-    - capitel_rigido: si True, usa elementos rígidos (E=30e12) entre nodo1 y arranques;
-                      si False, usa rigidez normal (30e9).
+    - capitel_rigido: si True, usa elementos rígidos (E = E_RIG = 30e9 kN/m2) entre nodo1 y arranques;
+                      si False, usa rigidez normal (E = E_C = 30e6 kN/m2).
     - enlace_extra: si True, añade un elemento rígido entre los nodos de arranque (2 y 3).
     Retorna un objeto FormFindingFEM ya configurado (sin ejecutar optimización).
     """
@@ -845,25 +885,25 @@ def build_arboreal_structure(base_fix, capitel_rigido=True, enlace_extra=False):
     solver.add_node(0.0, -0.1, 2.5)               # Nodo 3: arranque rama2
     
     # Nodos superiores (llegada a la losa)
-    solver.add_node(2.0, 0.0, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-600.0,0,0,0]) # Nodo 4
-    solver.add_node(-1.5, 1.2, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-600.0,0,0,0])# Nodo 5
+    solver.add_node(2.0, 0.0, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-P_NODO,0,0,0]) # Nodo 4
+    solver.add_node(-1.5, 1.2, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-P_NODO,0,0,0])# Nodo 5
     
     # Elementos
-    solver.add_element(0, 1, b=0.4, h=0.4, E=30e9, G=12e9, is_trunk=True)
+    solver.add_element(0, 1, b=0.4, h=0.4, E=E_C, G=G_C, is_trunk=True)
     
     # Enlaces capitel
-    E_cap = 30e12 if capitel_rigido else 30e9
-    G_cap = 12e12 if capitel_rigido else 12e9   # Bug corregido: G debe escalar con E
+    E_cap = E_RIG if capitel_rigido else E_C   # [FIX-1]
+    G_cap = G_RIG if capitel_rigido else G_C   # G escala con E
     solver.add_element(1, 2, b=1.0, h=1.0, E=E_cap, G=G_cap, is_rigid_link=True)
     solver.add_element(1, 3, b=1.0, h=1.0, E=E_cap, G=G_cap, is_rigid_link=True)
     
     # Enlace extra entre arranques (simula unión rígida adicional horizontal)
     if enlace_extra:
-        solver.add_element(2, 3, b=1.0, h=1.0, E=30e12, G=12e12)
+        solver.add_element(2, 3, b=1.0, h=1.0, E=E_RIG, G=G_RIG)
         
     # Ramas (sin optimización, ángulos fijos en 35°)
-    solver.add_element(2, 4, b=0.3, h=0.3, E=30e9, G=12e9, is_branch=True, top_node=4, alpha_inicial_deg=35.0)
-    solver.add_element(3, 5, b=0.3, h=0.3, E=30e9, G=12e9, is_branch=True, top_node=5, alpha_inicial_deg=35.0)
+    solver.add_element(2, 4, b=0.3, h=0.3, E=E_C, G=G_C, is_branch=True, top_node=4, alpha_inicial_deg=35.0)
+    solver.add_element(3, 5, b=0.3, h=0.3, E=E_C, G=G_C, is_branch=True, top_node=5, alpha_inicial_deg=35.0)
     
     return solver
 
@@ -881,8 +921,8 @@ def get_hiper_reactions(solver):
             # Nodo tope = nodo j → índices 6:9 (fuerzas) y 9:12 (momentos)
             F_tope = f_glob[6:9]
             M_tope = f_glob[9:12]
-            V = np.sqrt(F_tope[0]**2 + F_tope[1]**2) / 1000.0   # kN
-            M = np.sqrt(M_tope[0]**2 + M_tope[1]**2) / 1000.0   # kN·m
+            V = np.sqrt(F_tope[0]**2 + F_tope[1]**2)   # kN  [FIX-2] ya está en kN: no se divide
+            M = np.sqrt(M_tope[0]**2 + M_tope[1]**2)   # kN·m  [FIX-2]
             return V, M
     return 0.0, 0.0
 
@@ -969,7 +1009,7 @@ def run_experiments():
 
     print("\n" + "="*70)
     print("EXPERIMENTO A: CORRELACIÓN CON EL GRADO DE HIPERESTATICIDAD")
-    print("  [V_inicial = ángulos a 35°]  [V_final = post-optimización]")
+    print("  [estado inicial = geometría inicial Z0 = 2.5 m, sin optimizar]  [V_final = post-optimización]")
     print("="*70)
     # Casos en orden creciente de hiperestaticidad
     casos = [
@@ -980,7 +1020,7 @@ def run_experiments():
     ]
     resultados_A = []
     for desc, fix, cap_rig, enlace in casos:
-        # Estado inicial (α = 35°, sin optimizar)
+        # Estado inicial: geometría con que se construyó el modelo (Z0 = 2.5 m), sin optimizar
         s0 = build_arboreal_structure(fix, capitel_rigido=cap_rig, enlace_extra=enlace)
         V0, M0 = get_hiper_reactions(s0)
         T0 = s0.compute_T_res_global()
@@ -1001,7 +1041,7 @@ def run_experiments():
 
     print("\n" + "="*70)
     print("EXPERIMENTO B: LIBERACIÓN PROGRESIVA DE GRADOS DE LIBERTAD")
-    print("  [V_inicial = ángulos a 35°]  [V_final = post-optimización]")
+    print("  [estado inicial = geometría inicial Z0 = 2.5 m, sin optimizar]  [V_final = post-optimización]")
     print("="*70)
     configs = [
         ("Empotrado (todos fijos)",               [1,1,1,1,1,1]),
@@ -1042,20 +1082,20 @@ def run_experiments():
     solver_opt.add_node(0.0, 0.0, 1.5)
     solver_opt.add_node(0.0, 0.0, 2.5)
     solver_opt.add_node(0.0, 0.0, 2.5)
-    solver_opt.add_node(2.0, 0.0, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-600.0,0,0,0])
-    solver_opt.add_node(-1.5, 1.2, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-600.0,0,0,0])
-    solver_opt.add_element(0, 1, b=0.4, h=0.4, E=30e9,  G=12e9,  is_trunk=True)
-    solver_opt.add_element(1, 2, b=1.0, h=1.0, E=30e12, G=12e12, is_rigid_link=True)
-    solver_opt.add_element(1, 3, b=1.0, h=1.0, E=30e12, G=12e12, is_rigid_link=True)
-    solver_opt.add_element(2, 4, b=0.3, h=0.3, E=30e9,  G=12e9,  is_branch=True, top_node=4, alpha_inicial_deg=35.0)
-    solver_opt.add_element(3, 5, b=0.3, h=0.3, E=30e9,  G=12e9,  is_branch=True, top_node=5, alpha_inicial_deg=35.0)
+    solver_opt.add_node(2.0, 0.0, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-P_NODO,0,0,0])
+    solver_opt.add_node(-1.5, 1.2, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-P_NODO,0,0,0])
+    solver_opt.add_element(0, 1, b=0.4, h=0.4, E=E_C, G=G_C,  is_trunk=True)
+    solver_opt.add_element(1, 2, b=1.0, h=1.0, E=E_RIG, G=G_RIG, is_rigid_link=True)
+    solver_opt.add_element(1, 3, b=1.0, h=1.0, E=E_RIG, G=G_RIG, is_rigid_link=True)
+    solver_opt.add_element(2, 4, b=0.3, h=0.3, E=E_C, G=G_C,  is_branch=True, top_node=4, alpha_inicial_deg=35.0)
+    solver_opt.add_element(3, 5, b=0.3, h=0.3, E=E_C, G=G_C,  is_branch=True, top_node=5, alpha_inicial_deg=35.0)
 
     solver_opt.form_finding_loop(max_iter=10000, tol=1e-2, w_max=0.1, w_min=0.01, lam=0.1, verbose=False)
     
     # Calcular jacobiano, gradiente, etc.
     J, G0_vec, grad, norm_grad = compute_jacobian_alpha(solver_opt, delta=1e-4)
     if J is not None and G0_vec is not None:
-        U, S, Vt = np.linalg.svd(J, full_matrices=False)
+        U, S, Vt = np.linalg.svd(J, full_matrices=True)   # [FIX-3] SVD completa: U es 3x3 y U[:, rank:] no queda vacío
         rank = np.sum(S > 1e-6)
         nul_dim = 3 - rank
         print(f"  Gradiente J^T G = {grad}")
@@ -1066,12 +1106,13 @@ def run_experiments():
         print(f"  Valores singulares: {S}")
         print(f"  Vector residuo G(alpha*) = {G0_vec} kN")
         print(f"  Norma total del residuo: {np.linalg.norm(G0_vec):.6f} kN")
-        if rank < 3:
-            null_left = U[:, rank:]
-            proj_norm = np.linalg.norm(null_left.T @ G0_vec) if null_left.size > 0 else 0.0
-            print(f"  Norma de la proyección del residuo sobre Nul(J_G^T): {proj_norm:.6f} kN")
-        else:
-            print("  El jacobiano tiene rango completo.")
+        # [FIX-3] Proyecciones del residuo sobre los dos subespacios ortogonales de R^3
+        im_basis = U[:, :rank]            # base ortonormal de Im(J_G)
+        null_left = U[:, rank:]           # base ortonormal de Nul(J_G^T) (vacía si el rango es 3)
+        T_geo = np.linalg.norm(im_basis.T @ G0_vec)
+        T_hiper = np.linalg.norm(null_left.T @ G0_vec) if null_left.size > 0 else 0.0
+        print(f"  T_geo   = ||P_Im(J_G) G||     = {T_geo:.6f} kN")
+        print(f"  T_hiper = ||P_Nul(J_G^T) G||  = {T_hiper:.6f} kN")
     else:
         print("  No se encontraron ramas para calcular el jacobiano.")
         return
@@ -1176,19 +1217,19 @@ if __name__ == "__main__":
         solver.add_node(0.0, 0.0, 2.5)                    # 3. Arranque Rama 2
 
         # Nodos en losa superior (Carga puntual hacia abajo, z liberado para permitir acortamiento)
-        solver.add_node(2.0, 0.0, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-300.0,0,0,0])   # 4. Rama 1 top
-        solver.add_node(-1.5, 1.2, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-300.0,0,0,0])  # 5. Rama 2 top
+        solver.add_node(2.0, 0.0, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-P_NODO,0,0,0])   # 4. Rama 1 top
+        solver.add_node(-1.5, 1.2, 5.0, fix=[1,1,0,1,1,1], load=[0,0,-P_NODO,0,0,0])  # 5. Rama 2 top
 
         # ELEMENTOS
-        solver.add_element(0, 1, b=0.4, h=0.4, E=30e9, G=12e9, is_trunk=True)  # Columna Padre
+        solver.add_element(0, 1, b=0.4, h=0.4, E=E_C, G=G_C, is_trunk=True)  # Columna Padre
 
         # Enlaces rígidos (Simulan el bloque de concreto del capitel)
-        solver.add_element(1, 2, b=1.0, h=1.0, E=30e12, G=12e12, is_rigid_link=True)
-        solver.add_element(1, 3, b=1.0, h=1.0, E=30e12, G=12e12, is_rigid_link=True)
+        solver.add_element(1, 2, b=1.0, h=1.0, E=E_RIG, G=G_RIG, is_rigid_link=True)
+        solver.add_element(1, 3, b=1.0, h=1.0, E=E_RIG, G=G_RIG, is_rigid_link=True)
 
         # Ramas sujetas a optimización
-        solver.add_element(2, 4, b=0.3, h=0.3, E=30e9, G=12e9, is_branch=True, top_node=4, alpha_inicial_deg=35.0)
-        solver.add_element(3, 5, b=0.3, h=0.3, E=30e9, G=12e9, is_branch=True, top_node=5, alpha_inicial_deg=35.0)
+        solver.add_element(2, 4, b=0.3, h=0.3, E=E_C, G=G_C, is_branch=True, top_node=4, alpha_inicial_deg=35.0)
+        solver.add_element(3, 5, b=0.3, h=0.3, E=E_C, G=G_C, is_branch=True, top_node=5, alpha_inicial_deg=35.0)
 
         # EJECUCIÓN DEL ALGORITMO
         # max_iter=10000: límite empírico del experimento de convergencia (ajustar según estudio)
@@ -1205,19 +1246,23 @@ if __name__ == "__main__":
                 alpha_critico = min(alpha_critico, bp['alpha_deg'])
         T_res_final = history[-1]
 
-        # POST-PROCESO MCFT
-        solver.post_process_MCFT(
-            T_res_kN=T_res_final,
-            f_c_MPa=30.0,
-            E_s_MPa=200000.0,
-            A_s_mm2=200.0,
-            A_biela_mm2=200000.0,
-            V_u_kN=400.0,
-            theta_deg=alpha_critico
-        )
         solver.diagnostico_funicular()
 
-        # OPTIMIZACIÓN MORFOLÓGICA
-        solver.optimizar_dimensiones_circulares(f_c_MPa=30.0, h_losa_m=0.25)
+        # OPTIMIZACIÓN MORFOLÓGICA (primero: define las secciones reales de las ramas) [FIX-7]
+        D_padre, D_inf, d_sup = solver.optimizar_dimensiones_circulares(f_c_MPa=30.0, h_losa_m=0.25)
+
+        # POST-PROCESO MCFT con demanda axial y áreas reales [FIX-7]
+        N_u = solver.fuerza_axial_max_ramas()
+        for etiqueta, D in (("base / nodo", D_inf), ("cúspide", d_sup)):
+            A_biela = math.pi * (D * 1000.0)**2 / 4.0         # m -> mm ; área circular en mm2
+            solver.post_process_MCFT(
+                T_res_kN=T_res_final,
+                f_c_MPa=30.0,
+                E_s_MPa=200000.0,
+                A_s_mm2=200.0,
+                A_biela_mm2=A_biela,
+                N_u_kN=N_u,
+                phi=0.75,
+                etiqueta=etiqueta
+            )
         solver.plot_results()
-        solver.plot_gradient_field_2d(resolution=25, margin_deg=10.0)
